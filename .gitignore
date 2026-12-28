@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+*.db*
+*.sqlite*
+*.log*
+*.key
+*.pem
+*.crt
+*.lock
+token
+dashboard-key
+line.json
+telegram.json
+.config/
