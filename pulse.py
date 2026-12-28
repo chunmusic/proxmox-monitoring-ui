@@ -1,8 +1,8 @@
 """PVE Pulse. Fixed-target, read-only collector and HTTPS dashboard."""
 import telegram_notify
 import math, hashlib, hmac, http.client, json, os, re, ipaddress, shutil, socket
-import sqlite3, ssl, threading, time, urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import sqlite3, ssl, time
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from contextlib import contextmanager, closing
 
@@ -276,42 +276,6 @@ def data(hours):
           (state['machines'][-1]['key'],start,state['ts'],first,width)))
     return state
 
-def monitor():
-    while True:
-        started=time.monotonic()
-        try:collect()
-        except Exception as e: print("Collector error:",type(e).__name__,flush=True)
-        time.sleep(max(1,30-time.monotonic()+started))
-
-class Handler(BaseHTTPRequestHandler):
-    timeout=10
-    def log_message(self,*args):pass
-    def answer(self,code,body=b'',mime="application/json"):
-        self.send_response(code)
-        self.send_header("Cache-Control","no-store")
-        self.send_header("Content-Type",mime)
-        self.send_header("X-Content-Type-Options","nosniff")
-        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
-        self.send_header("Content-Length",str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def do_POST(self):
-        self.answer(404)
-    def do_GET(self):
-        if not allowed(self.client_address[0],self.headers):
-            return self.answer(403)
-        path=urllib.parse.urlsplit(self.path)
-        if path.path=='/api/state':
-            hours=urllib.parse.parse_qs(path.query).get("hours",['24'])[0]
-            if hours not in ['6','24','168','720']:return self.answer(400)
-            return self.answer(200,json.dumps(data(int(hours)),allow_nan=False).encode())
-        assets={'/':('index.html','text/html; charset=utf-8'),'/inter.woff2':('inter.woff2','font/woff2'),
-                '/dm.woff2':('dm.woff2','font/woff2'),'/thai.woff2':('thai.woff2','font/woff2'),
-                '/app.js':('app.js','text/javascript'),'/lucide.min.js':('lucide.min.js','text/javascript'),'/style.css':('style.css','text/css')}
-        if path.path not in assets:return self.answer(404)
-        name,mime=assets[path.path]
-        self.answer(200,(PUBLIC/name).read_bytes(),mime)
-
 class Redirect(BaseHTTPRequestHandler):
     def do_GET(self):
         if ipaddress.ip_address(self.client_address[0]) not in LAN:return self.send_error(403)
@@ -319,17 +283,3 @@ class Redirect(BaseHTTPRequestHandler):
         self.send_header("Location","https://192.0.2.10:3443/")
         self.end_headers()
     def log_message(self,*args):pass
-
-if __name__=='__main__':
-    init()
-    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(CFG/'server.pem',CFG/'server.key')
-    server=ThreadingHTTPServer((BIND,3443),Handler)
-    server.socket=ctx.wrap_socket(server.socket,server_side=True)
-    threading.Thread(target=telegram_notify.worker,args=(database,CFG),daemon=True).start()
-    threading.Thread(target=monitor,daemon=True).start()
-    try:
-        redirect=ThreadingHTTPServer((BIND,3000),Redirect)
-        threading.Thread(target=redirect.serve_forever,daemon=True).start()
-    except OSError:print("Redirect port busy",flush=True)
-    server.serve_forever()

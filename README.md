@@ -2,9 +2,22 @@
 
 PVE Pulse is a read-only HTTPS dashboard for one Proxmox VE node. It samples guest state, CPU, memory, network rates and storage every 30 seconds. SQLite retains up to 31 days of samples. The dashboard also shows recent tasks, backups and alert changes.
 
+## Live updates
+
+FastAPI runs on a single Uvicorn worker. Each completed sample triggers a Server-Sent Event on `/api/events`. Connected dashboards then request `/api/state` for their selected time window. Reconnecting clients receive an immediate refresh signal. A watchdog retries when the connection fails or readings stop arriving. The collection interval remains 30 seconds.
+
+The locally bundled Vue 3 runtime manages the dashboard shell, live status, navigation, time controls, storage pools, logs and backups. Other views still use the existing HTML and SVG renderers inside Vue. No JavaScript build step is needed.
+
 ## Run on Linux
 
-Use Python 3.11 or later, OpenSSL and flock. The Python code uses the standard library. The dashboard serves its fonts and icons locally.
+Use Python 3.11 or later, OpenSSL and flock. The dashboard serves its fonts, icons and Vue runtime locally. Install the backend in the project directory.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+Use one server process so the collector and notification worker each run once. The launcher starts `web.py` with TLS and disables proxy header handling.
 
 1. Replace the documentation addresses in `pulse.py` with your dashboard address (`192.0.2.10`), trusted subnet (`192.0.2.0/24`) and Proxmox address (`192.0.2.20`). Update the allowed hostnames and redirect URL too. Update matching display text in `public/app.js` and port bindings in `compose.yaml` if using Docker. The example expects a node named `pve1`. For another name, replace that name in the collector, dashboard and notification messages.
 2. Create a private configuration directory with `install -d -m 700 ~/.config/pve-pulse`. Place a TLS certificate and private key for the dashboard there as `server.pem` and `server.key`. Restrict the key to mode 600.
@@ -20,6 +33,6 @@ Run `python3 line_notify.py` or `python3 telegram_notify.py` in a private termin
 
 ## Tests and licenses
 
-Run `python3 -B -m unittest` from the project root before customizing the example settings. The tests use temporary databases and simulated API responses.
+Run `.venv/bin/python -m pip install -r requirements-dev.txt` and then `.venv/bin/python -B -m unittest` from the project root before customizing the example settings. The tests use temporary databases and simulated API responses.
 
-See LICENSE for the project license and the license files in public/ for bundled fonts and Lucide icons.
+See LICENSE for the project license and the license files in public/ for bundled fonts, Vue and Lucide icons.

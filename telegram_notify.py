@@ -118,14 +118,14 @@ def deliver(database,folder):
         db.execute('UPDATE tg_state SET sent=?,problem=NULL WHERE destination=?',(int(time.time()),destination))
     return True
 
-def worker(database,folder):
-    while True:
+def worker(database,folder,stop):
+    while not stop.is_set():
         try:
             sent=deliver(database,folder)
         except Exception as error:
             print('Notification worker:',type(error).__name__,flush=True)
             sent=False
-        time.sleep(1.2 if sent else 5)
+        stop.wait(1.2 if sent else 5)
 
 def match_chat(updates,nonce):
     for item in updates:

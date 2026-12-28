@@ -345,25 +345,74 @@ function capacityBanner() {
     })
     .join("");
 }
-function storage() {
-  const order = (d) => (state.capacity?.some((i) => i.name === d.name) ? 0 : 1);
-  return (
-    "<section><h2>Storage pools</h2>" +
-    [...state.disks]
-      .sort((a, b) => order(a) - order(b))
-      .map((d) => {
-        const issue = state.capacity?.find((i) => i.name === d.name);
-        const available =
-          d.available == null
-            ? "Available space unknown"
-            : bytes(d.available) + " available";
-        return `<hr>${bar(esc(d.name), d.total && d.used != null ? (100 * d.used) / d.total : null, issue ? "red" : "purple")}<p class="mut">${bytes(d.used)} used of ${bytes(d.total)} · ${available}</p>
- ${issue ? `<div class="storage-action"><b>${issue.severity === "critical" ? "Critical" : "Warning"} · ${esc(issue.reason)}</b><p>Check the pool in Proxmox and identify guests writing to it. Verify backups before moving data or expanding capacity. Confirm available space after remediation.</p></div>` : ""}`;
-      })
-      .join("") +
-    '<hr><small class="mut">Warning at 90% used. Critical at 95%, zero available space, or inactive storage.</small></section>'
-  );
+function StoragePools({ model }) {
+  const issues = new Map(model.snapshot.capacity.map(issue => [issue.name, issue]));
+  const pools = [...model.snapshot.disks].sort((a, b) =>
+    Number(issues.has(b.name)) - Number(issues.has(a.name)));
+  return h("section", [
+    h("h2", "Storage pools"),
+    ...pools.flatMap(d => {
+      const issue = issues.get(d.name);
+      const usage = d.total && d.used != null ? 100 * d.used / d.total : null;
+      const available = d.available == null ? "Available space unknown" : bytes(d.available) + " available";
+      return [
+        h("hr"),
+        h("div", { class: "line" }, [d.name, h("b", pct(usage))]),
+        h("div", { class: "bar" }, [h("div", { style: {
+          width: Math.min(100, usage || 0) + "%",
+          background: issue ? "var(--red)" : "var(--purple)",
+        } })]),
+        h("p", { class: "mut" }, bytes(d.used) + " used of " + bytes(d.total) + " · " + available),
+        issue && h("div", { class: "storage-action" }, [
+          h("b", (issue.severity === "critical" ? "Critical" : "Warning") + " · " + issue.reason),
+          h("p", "Check the pool in Proxmox and identify guests writing to it. Verify backups before moving data or expanding capacity. Confirm available space after remediation."),
+        ]),
+      ];
+    }),
+    h("hr"),
+    h("small", { class: "mut" }, "Warning at 90% used. Critical at 95%, zero available space, or inactive storage."),
+  ]);
 }
+
+function TaskLog({ model }) {
+  const backups = model.page === "Backups";
+  const rows = model.snapshot.events.filter(e =>
+    backups ? e.backup : model.filter === "All" || e.id === model.filter);
+  return h("section", [
+    h("div", { class: "line" }, [
+      h("h2", backups ? "Backup tasks" : "Proxmox tasks and collector log"),
+      !backups && h("select", { id: "filter", "aria-label": "Filter logs", value: model.filter,
+        onChange: e => { filter = e.target.value; render(); } }, [
+        h("option", "All"),
+        ...model.snapshot.machines.map(g => h("option", { value: String(g.id) }, g.name)),
+      ]),
+    ]),
+    h("p", { class: "mut" }, "Up to 250 recent Proxmox tasks · " + times[model.range]),
+    rows.length ? h("div", { class: "events" }, rows.map(e => {
+      const [color, symbol] = e.level === "error" ? ["red", "circle-alert"]
+        : e.level === "ok" ? ["green", "check"] : ["blue", "info"];
+      return h("div", { class: "event" }, [
+        h("span", { style: { background: "var(--" + color + ")" } }, [glyph(symbol)]),
+        h("time", fmt(e.ts * 1000) + " · " + e.id),
+        h("b", e.title),
+        h("div", { class: "event-detail" }, e.detail),
+      ]);
+    })) : h("p", { class: "mut" }, "No matching events in this window."),
+  ]);
+}
+
+const panels = { Storage: StoragePools, Logs: TaskLog, Backups: TaskLog };
+
+function Content({ model }) {
+  const panel = panels[model.page];
+  if (!panel) return h("div", { id: "content", innerHTML: model.html });
+  const warnings = [model.snapshot.error, ...model.snapshot.warnings].filter(Boolean);
+  return h("div", { id: "content" }, [
+    ...warnings.map(message => h("p", { class: "warn" }, message)),
+    h("div", { class: "stack" }, [h(panel, { model })]),
+  ]);
+}
+
 function signals() {
   const p = state.inventory_polls || {};
   const net = host.rx != null && host.tx != null;
@@ -443,7 +492,6 @@ function secondary() {
     ) +
     "</section>";
   if (page === "Guests") return list();
-  if (page === "Storage") return storage();
   if (page === "Alerts") return issues();
   if (page === "Network") return chart();
   if (page === "Metrics")
@@ -469,11 +517,6 @@ function secondary() {
         : "") +
       "<hr><h3>Notifications</h3><p>"+notificationStatus()+"</p><p>Private pairing on dashboard</p><code>python3 line_notify.py</code></section>"
     );
-  const rows =
-    page === "Backups"
-      ? events.filter((e) => e.backup)
-      : events.filter((e) => filter === "All" || e.id === filter);
-  return `<section><div class="line"><h2>${page === "Backups" ? "Backup tasks" : "Proxmox tasks and collector log"}</h2>${page === "Logs" ? '<select id="filter" aria-label="Filter logs"><option>All</option>' + machines.map((g) => '<option value="' + esc(g.id) + '" ' + (filter === String(g.id) ? "selected" : "") + ">" + esc(g.name) + "</option>").join("") + "</select>" : ""}</div>${page === "Backups" || page === "Logs" ? '<p class="mut">Up to 250 recent Proxmox tasks · ' + times[range] + "</p>" : ""}${timeline(rows)}</section>`;
 }
 function overview() {
   const metrics = [
@@ -550,75 +593,81 @@ function overview() {
  <section class="activity"><div class="line"><h2>Recent activity</h2>${btn("pageLogs", "View logs " + icon("arrow-right"), "View logs", "link")}</div>${timeline(events.slice(0, 4))}</section></div>`;
 }
 
+// Runtime-only Vue keeps the dashboard compatible with the strict script policy.
+const { createApp, h, shallowRef, ref, nextTick, onMounted, onUnmounted } = Vue;
+const view = shallowRef(null);
+const problem = ref("Connecting to monitor…");
+const connected = ref(false);
+
+function glyph(name) {
+  const key = name.replace(/(^|-)([a-z0-9])/g, (_, dash, c) => c.toUpperCase());
+  const [tag, attrs, children] = lucide.icons[key];
+  return h(tag, { ...attrs, class: "lucide lucide-" + name, "aria-hidden": true },
+    children.map(([type, props]) => h(type, props)));
+}
+
+function control(action, title, children, cls = "") {
+  return h("button", { type: "button", class: cls, "data-action": action,
+    title, "aria-label": title }, children);
+}
+
+function Navigation({ model }) {
+  const groups = { Topology: "Infrastructure", Metrics: "Monitoring" };
+  const g = model.host;
+  return h("nav", Object.entries(pages).flatMap(([name, symbol]) => [
+    groups[name] && h("div", { class: "group" }, groups[name]),
+    name === "Settings" && h("div", { class: "sidefoot" }, [
+      control("guest" + g.i, "Inspect system", [
+        glyph(g.icon), h("span", [g.name, h("small", { class: "status", innerHTML: status(g) })]),
+      ], "system"),
+    ]),
+    control("page" + name, name, [
+      glyph(symbol), name,
+      name === "Alerts" && model.count > 0 && h("small", model.count.toString()),
+    ], model.page === name ? "selected" : ""),
+  ]));
+}
+
+function Toolbar({ model }) {
+  const title = ["Overview", "Topology"].includes(model.page)
+    ? "Infrastructure " + model.page.toLowerCase() : model.page;
+  return h("header", [
+    control("menu", "Open navigation", [glyph("menu")], "mobile"),
+    h("div", { class: "headline" }, [
+      h("h1", title),
+      h("p", [model.source, model.host.name,
+        (connected.value ? "Live" : "Reconnecting") + " · " + fmt(model.now).slice(11)
+      ].join(" · ")),
+    ]),
+    h("div", { class: "tools" }, [
+      control("light", "Light mode", [glyph("sun")], model.dark ? "" : "on"),
+      control("dark", "Dark mode", [glyph("moon")], model.dark ? "on" : ""),
+    ]),
+    h("details", { id: "range" }, [
+      h("summary", { "aria-label": "Time range, " + times[model.range] },
+        [glyph("calendar-days"), h("span", times[model.range]), glyph("chevron-down")]),
+      h("div", { class: "range-options", role: "group", "aria-label": "Time range" },
+        Object.entries(times).map(([value, label]) => {
+          const selected = Number(value) === model.range;
+          return h("button", { "data-hours": value, "aria-pressed": selected },
+            [label, selected && glyph("check")]);
+        })),
+    ]),
+    control("refresh", "Reload readings", [glyph("refresh-cw")], "refresh"),
+  ]);
+}
+
 function render() {
   if (!state) return;
   if (!Object.hasOwn(pages, page)) page = "Topology";
   document.documentElement.classList.toggle("dark", dark);
-  const groups = { Topology: "Infrastructure", Metrics: "Monitoring" };
-  $("nav").innerHTML = Object.entries(pages)
-    .map(
-      ([n, i]) =>
-        (groups[n] ? '<div class="group">' + groups[n] + "</div>" : "") +
-        (n === "Settings"
-          ? '<div class="sidefoot">' +
-            btn(
-              "guest" + host.i,
-              icon(host.icon) +
-                "<span>" +
-                esc(host.name) +
-                '<small class="status">' +
-                status(host) +
-                "</small></span>",
-              "Inspect system",
-              "system",
-            ) +
-            "</div>"
-          : "") +
-        btn(
-          "page" + n,
-          icon(i) +
-            n +
-            (n === "Alerts" && alerts.length
-              ? "<small>" + alerts.length + "</small>"
-              : ""),
-          n,
-          page === n ? "selected" : "",
-        ),
-    )
-    .join("");
-  $("header").innerHTML =
-    btn("menu", icon("menu"), "Open navigation", "mobile") +
-    '<div class="headline"><h1>' +
-    (page === "Overview"
-      ? "Infrastructure overview"
-      : page === "Topology"
-        ? "Infrastructure topology"
-        : page) +
-    "</h1><p>" +
-    (state.error ? "Local LXC" : "Proxmox") +
-    " · " +
-    esc(host.name) +
-    " · Updated " +
-    fmt(now).slice(11) +
-    "</p></div>" +
-    themes() +
-    `<details id="range">
-      <summary aria-label="Time range, ${times[range]}">${icon("calendar-days")}<span>${times[range]}</span>${icon("chevron-down")}</summary>
-      <div class="range-options" role="group" aria-label="Time range">
-        ${Object.entries(times)
-          .map(
-            ([value, label]) =>
-              `<button data-hours="${value}" aria-pressed="${Number(value) === range}">${label}${Number(value) === range ? icon("check") : ""}</button>`,
-          )
-          .join("")}
-      </div>
-    </details>` +
-    btn("refresh", icon("refresh-cw"), "Reload readings", "refresh");
+  const viewport = $(".viewport");
+  const x = viewport?.scrollLeft || 0, y = viewport?.scrollTop || 0;
   const banner = (page === "Alerts" ? [] : [state.error, ...state.warnings])
     .filter(Boolean)
     .map((w) => '<p class="warn">' + esc(w) + "</p>")
     .join("");
-  $("#content").innerHTML =
+  const html = panels[page] ? null :
     page === "Overview"
       ? capacityBanner() + overview()
       : banner +
@@ -629,51 +678,37 @@ function render() {
             chart() +
             "</div>"
           : '<div class="stack">' + secondary() + "</div>");
-  lucide.createIcons();
-  graph();
-  scale();
+  view.value = { page, host, range, now, dark, snapshot: state, filter, count: alerts.length, html,
+    source: state.error ? "Local LXC" : "Proxmox" };
+  nextTick(() => {
+    lucide.createIcons();
+    graph();
+    scale();
+    $(".viewport")?.scrollTo(x, y);
+  });
 }
-let lastInteraction = 0;
-for (const event of ["pointerdown", "keydown", "click"]) {
-  document.addEventListener(
-    event,
-    () => {
-      lastInteraction = Date.now();
-    },
-    true,
-  );
+
+function unavailable(message) {
+  state = null;
+  view.value = null;
+  problem.value = message;
 }
+
 async function load(background = false) {
   const id = ++request;
   try {
-    const r = await fetch("/api/state?hours=" + range, { cache: "no-store" });
+    const r = await fetch("/api/state?hours=" + range, { cache: "no-store", signal: AbortSignal.timeout(12000) });
     if (id !== request) return;
     if (r.status === 403) {
-      state = null;
-      $("nav").innerHTML = $("header").innerHTML = "";
-      $("#content").innerHTML =
-        "<section>Open PVE Pulse directly from your home network.</section>";
+      unavailable("Open PVE Pulse directly from your home network.");
       return;
     }
+    if (!r.ok) throw Error("State request failed");
     const s = await r.json();
     if (id !== request) return;
-    if (!s.ts || Date.now() - s.ts * 1000 > 100000) throw Error();
-    const signature = (snapshot) =>
-      JSON.stringify(
-        [...(snapshot?.capacity || []), ...(snapshot?.checks || [])].map(
-          (a) => [a.name, a.severity, a.reason, a.since, a.unverified],
-        ),
-      );
-    const changed = signature(s) !== signature(state);
-    if (
-      background &&
-      !changed &&
-      ((state?.ts === s.ts && JSON.stringify(state?.notifications)===JSON.stringify(s.notifications)) ||
-        Date.now() - lastInteraction < 1200 ||
-        $("#filter:focus") ||
-        $("#range")?.open)
-    )
-      return;
+    if (!s.ts || Date.now() - s.ts * 1000 > 100000) throw Error("Stale sample");
+    if (background && state?.ts === s.ts && view.value?.range === range &&
+        JSON.stringify(state.notifications) === JSON.stringify(s.notifications)) return;
     const key = machines[chosen]?.key;
     if (s.source !== state?.source) filter = "All";
     state = s;
@@ -698,17 +733,10 @@ async function load(background = false) {
       machines[chosen].status !== showState
     )
       chosen = host.i;
-    const v = $(".viewport"),
-      x = v?.scrollLeft,
-      y = v?.scrollTop;
     render();
-    $(".viewport")?.scrollTo(x || 0, y || 0);
   } catch (e) {
-    state = null;
-    $("nav").innerHTML = "";
-    $("header").innerHTML = "";
-    $("#content").innerHTML =
-      '<section role="alert"><h2>Measurements unavailable</h2><p>Check the dashboard connection and collector. Retrying in 15 seconds.</p></section>';
+    if (id !== request) return;
+    unavailable("Measurements unavailable. Checking the connection and collector again shortly.");
     console.error(e);
   }
 }
@@ -759,8 +787,10 @@ document.addEventListener("click", (e) => {
     if (page !== "Topology") showState = "all";
     chosen = id;
     go("Topology");
-    $(".viewport").scrollTo(x || 0, y || 0);
-    if (innerWidth <= 960) $(".info").scrollIntoView({ behavior: "smooth" });
+    nextTick(() => {
+      $(".viewport")?.scrollTo(x || 0, y || 0);
+      if (innerWidth <= 960) $(".info")?.scrollIntoView({ behavior: "smooth" });
+    });
     return;
   }
   if (a === "logs") {
@@ -785,12 +815,6 @@ document.addEventListener("click", (e) => {
     v.scrollTop = (v.scrollHeight - v.clientHeight) / 2;
   }
 });
-document.addEventListener("change", (e) => {
-  if (e.target.id === "filter") {
-    filter = e.target.value;
-    render();
-  }
-});
 document.addEventListener("pointermove", (e) => {
   const t = $("#tip"),
     s = e.target.closest("[data-tip]")?.dataset.tip;
@@ -807,10 +831,44 @@ window.onpopstate = () => {
   render();
 };
 window.onresize = graph;
-load();
-setInterval(() => {
-  load(true);
-}, 15000);
+createApp({
+  setup() {
+    let stream, watchdog;
+    onMounted(() => {
+      if (window.EventSource) {
+        stream = new EventSource("/api/events");
+        stream.onopen = () => { connected.value = true; };
+        stream.onerror = () => { connected.value = false; };
+        stream.onmessage = () => load(true);
+      } else load();
+      // Recover from a stalled collector, buffered stream or failed request.
+      watchdog = setInterval(() => {
+        if (!connected.value || !state || Date.now() - now > 60000) load(true);
+      }, 15000);
+    });
+    onUnmounted(() => {
+      stream?.close();
+      clearInterval(watchdog);
+    });
+    return () => {
+      const model = view.value;
+      return [
+        h("aside", [
+          h("div", { class: "brand" }, [glyph("activity"), "PVE Pulse"]),
+          model && h(Navigation, { model }),
+        ]),
+        h("main", [
+          model && h(Toolbar, { model }),
+          model
+            ? h(Content, { key: model.page, model })
+            : h("div", { id: "content", key: "message" }, [
+                h("section", { role: "status" }, problem.value),
+              ]),
+        ]),
+      ];
+    };
+  },
+}).mount("#dashboard");
 document.addEventListener("focusin", (e) => {
   const picker = $("#range");
   if (picker && !picker.contains(e.target)) picker.open = false;
