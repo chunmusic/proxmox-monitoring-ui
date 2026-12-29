@@ -8,6 +8,14 @@ FastAPI runs on a single Uvicorn worker. Each completed sample triggers a Server
 
 The locally bundled Vue 3 runtime manages the dashboard shell, live status, navigation, time controls, storage pools, logs and backups. Other views still use the existing HTML and SVG renderers inside Vue. No JavaScript build step is needed.
 
+## Guest logs
+
+Open **Guests → Logs** on a VM or LXC row, or select a guest on the **Logs** page. Search by action or result, hide console sessions, or select failures and monitor observations. The time picker covers 6 hours through 30 days. Each guest view shows up to the newest 500 matching time-window entries before text and category filtering.
+
+The collector archives tasks with a matching guest ID from the latest 250 visible node tasks per poll. It updates repeated tasks by a digest of the Proxmox task identifier. It also records the first observation, sampled state changes, uptime decreases and monitoring gaps longer than 90 seconds. CPU, memory and uptime on those entries come from the observation, which may be later than the actual change. The archive expires after 31 days.
+
+Older tasks outside the initial Proxmox window, tasks without a guest ID, and changes between polls can be missing. Reusing an ID for another guest of the same type can combine their histories. Guest OS logs, application logs, console contents and task output are outside this view. Anyone with dashboard access can see the task status text.
+
 ## Run on Linux
 
 Use Python 3.11 or later, OpenSSL and flock. The dashboard serves its fonts, icons and Vue runtime locally. Install the backend in the project directory.

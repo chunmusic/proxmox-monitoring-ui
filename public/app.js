@@ -374,32 +374,111 @@ function StoragePools({ model }) {
   ]);
 }
 
-function TaskLog({ model }) {
-  const backups = model.page === "Backups";
-  const rows = model.snapshot.events.filter(e =>
-    backups ? e.backup : model.filter === "All" || e.id === model.filter);
-  return h("section", [
-    h("div", { class: "line" }, [
-      h("h2", backups ? "Backup tasks" : "Proxmox tasks and collector log"),
-      !backups && h("select", { id: "filter", "aria-label": "Filter logs", value: model.filter,
-        onChange: e => { filter = e.target.value; render(); } }, [
-        h("option", "All"),
-        ...model.snapshot.machines.map(g => h("option", { value: String(g.id) }, g.name)),
-      ]),
-    ]),
-    h("p", { class: "mut" }, "Up to 250 recent Proxmox tasks · " + times[model.range]),
-    rows.length ? h("div", { class: "events" }, rows.map(e => {
-      const [color, symbol] = e.level === "error" ? ["red", "circle-alert"]
-        : e.level === "ok" ? ["green", "check"] : ["blue", "info"];
-      return h("div", { class: "event" }, [
-        h("span", { style: { background: "var(--" + color + ")" } }, [glyph(symbol)]),
-        h("time", fmt(e.ts * 1000) + " · " + e.id),
-        h("b", e.title),
-        h("div", { class: "event-detail" }, e.detail),
-      ]);
-    })) : h("p", { class: "mut" }, "No matching events in this window."),
+const taskLabels = {
+  qmstart: "Start VM", qmstop: "Stop VM", qmshutdown: "Shut down VM",
+  qmreboot: "Reboot VM", qmreset: "Reset VM", qmcreate: "Create VM",
+  qmigrate: "Migrate VM", vzstart: "Start container", vzstop: "Stop container",
+  vzshutdown: "Shut down container", vzreboot: "Reboot container",
+  vzcreate: "Create container", vzclone: "Clone container", vzdump: "Backup",
+  vncproxy: "Console session", spiceproxy: "SPICE session", termproxy: "Terminal session",
+};
+
+function activityRow(e) {
+  const [color, symbol] = e.level === "error" ? ["red", "circle-alert"]
+    : e.level === "ok" ? ["green", "check"] : ["blue", "info"];
+  const observation = e.kind === "observation";
+  const details = [];
+  if (observation) {
+    details.push("Observed " + e.detail, "CPU " + pct(e.cpu), "RAM " + pct(e.mem),
+      "Uptime " + duration(e.uptime));
+    if (e.previous) details.push("Previous reading " + fmt(e.previous * 1000));
+  } else if (e.start) {
+    details.push(e.title, "Started " + fmt(e.start * 1000));
+    if (e.end) details.push("Finished " + fmt(e.end * 1000), (e.end - e.start) + "s");
+  }
+  return h("div", { class: "event" }, [
+    h("span", { style: { background: "var(--" + color + ")" } }, [glyph(symbol)]),
+    h("time", fmt(e.ts * 1000) + " · " + e.id + (observation ? " · Monitor" : "")),
+    h("b", Object.hasOwn(taskLabels, e.title) ? taskLabels[e.title] : e.title),
+    !observation && h("div", { class: "event-detail" }, e.detail),
+    details.length > 0 && h("small", { class: "mut" }, details.join(" · ")),
   ]);
 }
+
+const TaskLog = {
+  props: ["model"],
+  setup(props) {
+    const result = shallowRef(null), message = ref(""), query = ref(""), category = ref("all");
+    const guest = Vue.computed(() => props.model.page === "Logs" &&
+      props.model.snapshot.machines.find(g => g.key === props.model.filter));
+    Vue.watch([() => guest.value?.key, () => props.model.range, () => props.model.now],
+      async ([key, hours], previous, cleanup) => {
+        if (key !== previous[0] || hours !== previous[1]) {
+          result.value = null;
+          message.value = "";
+        }
+        if (!key || key === "local" || !/^(qemu|lxc)\/[0-9]+$/.test(key)) return;
+        const controller = new AbortController();
+        cleanup(() => controller.abort());
+        try {
+          const r = await fetch('/api/guests/' + key + '/events?hours=' + hours,
+            { signal: controller.signal, cache: "no-store" });
+          if (!r.ok) throw Error();
+          const data = await r.json();
+          if (controller.signal.aborted) return;
+          result.value = data;
+          message.value = "";
+        } catch {
+          if (!controller.signal.aborted) {
+            result.value = null;
+            message.value = "Guest history unavailable. Retrying with the next sample.";
+          }
+        }
+      }, { immediate: true });
+    return () => {
+      const model = props.model, backups = model.page === "Backups", g = guest.value;
+      const guests = model.snapshot.machines.filter(m => /^(qemu|lxc)\//.test(m.key));
+      const source = g ? result.value?.events || [] : model.snapshot.events.filter(e => !backups || e.backup);
+      const term = query.value.trim().toLowerCase();
+      const rows = source.filter(e =>
+        (category.value === "all" ||
+         (category.value === "errors" && e.level === "error") ||
+         (category.value === "activity" && e.kind !== "console") ||
+         e.kind === category.value) &&
+        (!term || [e.id, e.title, taskLabels[e.title], e.detail].join(" ").toLowerCase().includes(term)));
+      const loading = g && !result.value;
+      return h("section", { class: "task-log" }, [
+        h("div", { class: "line" }, [
+          h("h2", backups ? "Backup tasks" : g ? g.name + " · " + g.type + " " + g.id : "Proxmox tasks and collector log"),
+          !backups && h("select", { id: "filter", "aria-label": "Filter logs", value: model.filter,
+            onChange: e => { filter = e.target.value; category.value = "all"; query.value = ""; render(); } }, [
+            h("option", { value: "All" }, "All systems"),
+            ...guests.map(m => h("option", { value: m.key }, m.name + " · " + m.type + " " + m.id)),
+          ]),
+        ]),
+        h("p", { class: "mut" }, times[model.range] + " · " + (g
+          ? "Proxmox tasks and sampled state changes" + (result.value?.limited ? " · Latest 500 events" : "")
+          : "Up to 250 recent Proxmox tasks")),
+        h("div", { class: "log-controls" }, [
+          h("input", { type: "search", placeholder: "Search activity or result", "aria-label": "Search logs",
+            value: query.value, onInput: e => { query.value = e.target.value; } }),
+          !backups && h("select", { "aria-label": "Activity type", value: category.value,
+            onChange: e => { category.value = e.target.value; } }, [
+            h("option", { value: "all" }, "All activity"),
+            h("option", { value: "activity" }, "Hide console sessions"),
+            h("option", { value: "errors" }, "Failures"),
+            g && h("option", { value: "observation" }, "Monitor observations"),
+            h("option", { value: "console" }, "Console sessions"),
+          ]),
+          !loading && h("small", { class: "mut" }, rows.length + (rows.length === 1 ? " event" : " events")),
+        ]),
+        rows.length ? h("div", { class: "events" }, rows.map(activityRow))
+          : h("p", { role: "status", class: "mut" }, loading
+            ? message.value || "Loading guest history…" : "No matching events in this window."),
+      ]);
+    };
+  },
+};
 
 const panels = { Storage: StoragePools, Logs: TaskLog, Backups: TaskLog };
 
@@ -475,6 +554,7 @@ function secondary() {
         "CPU",
         "RAM",
         "Running · " + (range < 24 * 7 ? range + "h" : range / 24 + "d"),
+        "Activity",
       ],
       machines.map((g) => [
         btn(
@@ -488,6 +568,7 @@ function secondary() {
         g.status === "stopped" ? "—" : pct(g.cpu),
         g.status === "stopped" ? "—" : pct(g.mem),
         uptime(g),
+        btn("logs-" + g.i, "Logs", "View logs for " + esc(g.name), "link"),
       ]),
     ) +
     "</section>";
@@ -710,7 +791,7 @@ async function load(background = false) {
     if (background && state?.ts === s.ts && view.value?.range === range &&
         JSON.stringify(state.notifications) === JSON.stringify(s.notifications)) return;
     const key = machines[chosen]?.key;
-    if (s.source !== state?.source) filter = "All";
+    if (s.source !== state?.source || !s.machines.some(g => g.key === filter)) filter = "All";
     state = s;
     now = s.ts * 1000;
     events = s.events;
@@ -793,8 +874,9 @@ document.addEventListener("click", (e) => {
     });
     return;
   }
-  if (a === "logs") {
-    filter = machines[chosen] === host ? "All" : String(machines[chosen].id);
+  if (a === "logs" || a.startsWith("logs-")) {
+    const target = a === "logs" ? machines[chosen] : machines[Number(a.slice(5))];
+    filter = target === host ? "All" : target.key;
     go("Logs");
     return;
   }

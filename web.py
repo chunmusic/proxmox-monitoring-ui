@@ -100,6 +100,14 @@ async def events(request: Request):
                              headers={'X-Accel-Buffering': 'no'})
 
 
+@app.get('/api/guests/{kind}/{vmid}/events')
+def guest_events(kind: str, vmid: int, hours: str = '24'):
+    if kind not in {'qemu', 'lxc'} or hours not in {'6', '24', '168', '720'}:
+        return Response(status_code=400)
+    result = pulse.guest_activity(f'{kind}/{vmid}', int(hours))
+    return Response(status_code=404) if result is None else result
+
+
 @app.get('/api/state')
 def state(hours: str = '24'):
     if hours not in {'6', '24', '168', '720'}:

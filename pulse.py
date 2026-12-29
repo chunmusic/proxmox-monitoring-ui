@@ -89,10 +89,79 @@ def inventory(rows):
     return sorted(machines,key=lambda g:(g['type']=='Host',str(g['id']))),disks
 
 def task_events(rows):
-    return [dict(ts=int(r.get('endtime') or r['starttime']),id=str(r.get('id') or NODE),
-          title=str(r['type']),detail=str(r.get('status') or 'In progress')[:220],
-          level='ok' if r.get('status')=='OK' else 'error' if r.get('status') else 'info',
-          backup=r['type']=='vzdump') for r in rows if r.get("node",NODE)==NODE]
+    events = []
+    for r in rows:
+        if r.get("node", NODE) != NODE:
+            continue
+        start = int(r["starttime"])
+        end = int(r["endtime"]) if r.get("endtime") else None
+        result = r.get("status")
+        events.append(dict(ts=end or start, id=str(r.get("id") or NODE),
+            title=str(r["type"]), detail=str(result or "In progress")[:220],
+            level="ok" if result == "OK" else "error" if result else "info",
+            backup=r["type"] == "vzdump", start=start, end=end,
+            kind="console" if r["type"] in ("vncproxy", "vncshell", "spiceproxy", "termproxy") else "task"))
+    return events
+
+
+def record_activity(db, ts, machines, rows):
+    guests = {str(g["id"]): g for g in machines if g["type"] in ("VM", "LXC") and g["key"] != "local"}
+    cutoff = ts - 31 * 86400
+
+    def save(key, uid, event):
+        db.execute("""INSERT INTO guest_events(k,uid,ts,payload) VALUES(?,?,?,?)
+            ON CONFLICT(k,uid) DO UPDATE SET ts=excluded.ts,payload=excluded.payload
+            WHERE guest_events.payload != excluded.payload""",
+            (key, uid, event["ts"], json.dumps(event)))
+
+    for row in rows:
+        guest = guests.get(str(row.get("id")))
+        if not guest or row.get("node", NODE) != NODE:
+            continue
+        task = row["type"]
+        if (task.startswith("qm") and guest["type"] != "VM") or (
+                task.startswith("vz") and task != "vzdump" and guest["type"] != "LXC"):
+            continue
+        event = task_events([row])[0]
+        if event["ts"] < cutoff:
+            continue
+        # UPIDs can contain usernames. Keep only a stable digest for deduplication.
+        identity = row.get("upid") or json.dumps([task, event["start"], row.get("pid")])
+        save(guest["key"], hashlib.sha256(identity.encode()).hexdigest(), event)
+
+    for guest in guests.values():
+        key = guest["key"]
+        old = db.execute("SELECT ts,status,uptime FROM guest_last WHERE k=?", (key,)).fetchone()
+        status, uptime = guest["status"], guest.get("uptime")
+        title = None
+        if not old:
+            title = "First observation"
+        elif ts - old[0] > 90:
+            title = "Monitoring resumed"
+        elif status != old[1]:
+            title = f"{old[1].capitalize()} → {status}"
+        elif status == "running" and old[2] is not None and uptime is not None and uptime < old[2]:
+            title = "Uptime reset"
+        if title:
+            save(key, f"sample-{ts}", dict(ts=ts, id=str(guest["id"]), kind="observation",
+                title=title, detail=status, level="info", cpu=guest.get("cpu"),
+                mem=guest.get("mem"), uptime=uptime, previous=old[0] if old else None))
+        db.execute("INSERT OR REPLACE INTO guest_last VALUES(?,?,?,?)", (key, ts, status, uptime))
+    db.execute("DELETE FROM guest_events WHERE ts < ?", (cutoff,))
+    db.execute("DELETE FROM guest_last WHERE ts < ?", (cutoff,))
+
+
+def guest_activity(key, hours):
+    current = snapshot
+    if not any(g["key"] == key and g["type"] in ("VM", "LXC") and key != "local"
+               for g in current.get("machines", [])):
+        return None
+    end = current["ts"]
+    with database() as db:
+        rows = db.execute("""SELECT payload FROM guest_events WHERE k=? AND ts BETWEEN ? AND ?
+            ORDER BY ts DESC, rowid DESC LIMIT 501""", (key, end - hours * 3600, end)).fetchall()
+    return {"events": [json.loads(row[0]) for row in rows[:500]], "limited": len(rows) > 500}
+
 
 @contextmanager
 def database():
@@ -106,6 +175,10 @@ def init():
         CREATE TABLE IF NOT EXISTS active_alerts(k TEXT PRIMARY KEY,payload TEXT);
         CREATE TABLE IF NOT EXISTS alert_history(ts INTEGER,name TEXT,action TEXT,severity TEXT,reason TEXT);
         CREATE TABLE IF NOT EXISTS polls(ts INTEGER PRIMARY KEY, ok INTEGER, ms REAL);
+        CREATE TABLE IF NOT EXISTS guest_events(k TEXT,uid TEXT,ts INTEGER,payload TEXT,PRIMARY KEY(k,uid));
+        CREATE INDEX IF NOT EXISTS guest_time ON guest_events(k,ts);
+        CREATE INDEX IF NOT EXISTS guest_expiry ON guest_events(ts);
+        CREATE TABLE IF NOT EXISTS guest_last(k TEXT PRIMARY KEY,ts INTEGER,status TEXT,uptime INTEGER);
         CREATE TABLE IF NOT EXISTS journal(ts INTEGER,detail TEXT);
         """)
 def capacity_issues(disks):
@@ -167,6 +240,7 @@ def record_alerts(db,ts,disks,error,warnings):
 
 def collect():
     global snapshot,last_error
+    task_rows = []
     tokenfile=CFG/'token'
     error=''; warnings=[];tasks=[];poll_start=None;poll_ms=None;load1=None
     try:
@@ -184,7 +258,9 @@ def collect():
         machines,disks=inventory(resources)
         other_nodes=sum(1 for r in resources if r.get('type')=='node' and r.get('node')!=NODE)
         try:
-            tasks=task_events(api("nodes/pve1/tasks?limit=250",token))
+            rows=api("nodes/pve1/tasks?limit=250",token)
+            tasks=task_events(rows)
+            task_rows=rows
         except (Problem,OSError,ValueError,http.client.HTTPException) as exc:
             warnings.append("Task log unavailable · "+(str(exc) if isinstance(exc,Problem) else type(exc).__name__))
         host=machines[-1]
@@ -219,6 +295,7 @@ def collect():
         warnings=[]
     ts=int(time.time())
     with database() as db:
+        record_activity(db,ts,machines,task_rows)
         observed=disks
         if not error and db.execute("SELECT 1 FROM active_alerts WHERE k='disk:Local filesystem'").fetchone():
             disk=shutil.disk_usage("/")
