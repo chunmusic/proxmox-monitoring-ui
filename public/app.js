@@ -74,6 +74,17 @@ function scale() {
   $('[data-action="out"]').disabled = zoom <= 0.6;
   $('[data-action="in"]').disabled = zoom >= 2;
 }
+const compact = matchMedia("(max-width: 1110px)");
+function drawer(open) {
+  $("aside").classList.toggle("open", open);
+  $("main").inert = open;
+  const toggle = $('[data-action="menu"]');
+  toggle?.setAttribute("aria-expanded", String(open));
+  if (open) $("nav .selected")?.focus();
+  else if (compact.matches) toggle?.focus({ preventScroll: true });
+}
+compact.addEventListener("change", () => drawer(false));
+
 function go(name) {
   if (page !== name) {
     page = name;
@@ -208,7 +219,7 @@ function mapView() {
           j,
         ) => `<div class="twig ${j <= end ? "path" : ""} ${j === end ? "current" : ""}">
     <button class="leaf" data-action="guest${g.i}" title="${esc(g.name)} · ${esc(g.status)} · ${uptime(g)} availability" aria-pressed="${chosen === g.i}">
-    <i class="lamp ${esc(g.status)}" aria-label="${esc(g.status)}"></i><span>${esc(g.name)}</span><small>${esc(g.id)}</small>
+    <i class="lamp ${esc(g.status)}" role="img" aria-label="${esc(g.status)}"></i><span>${esc(g.name)}</span><small>${esc(g.id)}</small>
     </button></div>`,
       )
       .join("")}</div>`;
@@ -235,9 +246,51 @@ function inspector() {
 }
 function chart() {
   const net = page === "Network";
-  return `<section class="chart"><div class="line"><div><h2>${net ? "Network traffic" : state.error ? "Container performance" : "Host performance"}</h2><p class="mut">${esc(host.name)} · Recorded samples</p></div><div class="flex legend"><span class="flex"><i class="dot" style="background:var(--orange)"></i>${net ? "RX Mbps" : "CPU"}</span><span class="flex"><i class="dot" style="background:var(--purple)"></i>${net ? "TX Mbps" : "RAM"}</span></div></div><div class="plot"></div></section>`;
+  const values = net ? [host.rx, host.tx] : [host.cpu, host.mem];
+  const latest = values.map(value => value == null ? "—" :
+    net ? Number(value.toFixed(2)) + " Mbps" : pct(value));
+  return `<section class="chart"><div class="line"><div><h2>${net ? "Network traffic" : state.error ? "Container performance" : "Host performance"}</h2><p class="mut">${esc(host.name)} · Recorded samples</p></div><div class="flex legend"><span class="flex"><i class="dot" style="background:var(--orange)"></i>${net ? "RX" : "CPU"} <b>${latest[0]}</b></span><span class="flex"><i class="dot" style="background:var(--purple)"></i>${net ? "TX" : "RAM"} <b>${latest[1]}</b></span></div></div><div class="plot"></div></section>`;
 }
+// One keyboard stop per series, with the same readings as the pointer tooltip.
+function browseSeries(element, label, count, reading, position) {
+  let index = count - 1;
+  element.tabIndex = 0;
+  element.setAttribute("role", "slider");
+  element.setAttribute("aria-label", label);
+  element.setAttribute("aria-valuemin", "0");
+  element.setAttribute("aria-valuemax", count - 1);
+  function select(next, show) {
+    index = Math.max(0, Math.min(next, count - 1));
+    const text = reading(index);
+    element.setAttribute("aria-valuenow", index);
+    element.setAttribute("aria-valuetext", text);
+    element.style.setProperty("--cursor", position(index) * 100 + "%");
+    if (!show) return;
+    const tip = $("#tip"), box = element.getBoundingClientRect();
+    tip.textContent = text;
+    tip.hidden = false;
+    tip.style.left = Math.max(4, Math.min(innerWidth - tip.offsetWidth - 4,
+      box.left + position(index) * box.width - tip.offsetWidth / 2)) + "px";
+    tip.style.top = Math.max(4, box.top - tip.offsetHeight - 6) + "px";
+  }
+  element.onfocus = () => select(index, true);
+  element.onblur = () => { $("#tip").hidden = true; };
+  element.onkeydown = (e) => {
+    const keys = { Home: 0, End: count - 1, ArrowLeft: index - 1, ArrowRight: index + 1,
+      ArrowDown: index - 1, ArrowUp: index + 1 };
+    if (!Object.hasOwn(keys, e.key)) return;
+    e.preventDefault();
+    select(keys[e.key], true);
+  };
+  select(index, false);
+}
+
 function graph() {
+  for (const row of all(".blocks")) {
+    const bins = row.children;
+    browseSeries(row, "Observed running time", bins.length,
+      i => bins[i].dataset.tip, i => (i + 0.5) / bins.length);
+  }
   const p = $(".plot");
   if (!p || !state) return;
   const net = page === "Network",
@@ -309,6 +362,13 @@ function graph() {
       ) +
       "</span>";
   p.innerHTML = "<svg>" + svg + "</svg>" + labels;
+  const reading = (r) => fmt(r[0] * 1000) + " · " +
+    r.slice(1).map((v, i) =>
+      (net ? ["RX", "TX"] : ["CPU", "RAM"])[i] + " " +
+      (v == null ? "—" : Number(v.toFixed(3)) + (net ? " Mbps" : "%"))
+    ).join(" · ");
+  browseSeries(p, net ? "Network traffic" : "Resource usage", hist.length,
+    i => reading(hist[i]), i => (hist[i][0] - start) / span);
   p.onpointermove = (e) => {
     const t = start + ((e.clientX - p.getBoundingClientRect().left) * span) / w;
     const r = hist.reduce((a, b) =>
@@ -318,15 +378,7 @@ function graph() {
       p.dataset.tip = "No measurements";
       return;
     }
-    p.dataset.tip =
-      fmt(r[0] * 1000) +
-      " · " +
-      r
-        .slice(1)
-        .map((v) =>
-          v == null ? "—" : Number(v.toFixed(3)) + (net ? " Mbps" : "%"),
-        )
-        .join(" / ");
+    p.dataset.tip = reading(r);
   };
 }
 function capacityBanner() {
@@ -459,13 +511,13 @@ function secondary() {
     return (
       '<section><h2>Appearance</h2><hr><div class="flex">' +
       themes() +
-      "</div><hr><h3>192.0.2.20 · pve1</h3><p>" +
+      "</div><hr><h3>" + esc(host.name) + "</h3><p>" +
       esc(state.error || "Read-only API connected") +
       "</p><p>Last sample · " +
       fmt(now) +
       "</p><p>Checks every 30 seconds · History retained for up to 31 days</p>" +
       (state.other_nodes
-        ? "<p>This dashboard monitors pve1 only. Other cluster nodes are excluded.</p>"
+        ? "<p>This dashboard monitors the selected host only. Other cluster nodes are excluded.</p>"
         : "") +
       "<hr><h3>Notifications</h3><p>"+notificationStatus()+"</p><p>Private pairing on dashboard</p><code>python3 line_notify.py</code></section>"
     );
@@ -515,7 +567,7 @@ function overview() {
           "</strong><small>" +
           sub +
           "</small></span>",
-        label,
+        label + " · " + value + " · Open " + route,
         "tile",
       ),
     )
@@ -550,9 +602,25 @@ function overview() {
  <section class="activity"><div class="line"><h2>Recent activity</h2>${btn("pageLogs", "View logs " + icon("arrow-right"), "View logs", "link")}</div>${timeline(events.slice(0, 4))}</section></div>`;
 }
 
+// Refresh replaces HTML panels. Keep keyboard users on the same control.
+function restoreControls(active) {
+  $("nav [aria-current]")?.removeAttribute("aria-current");
+  $("nav .selected")?.setAttribute("aria-current", "page");
+  $('[data-action="menu"]')?.setAttribute("aria-expanded", String(!!$("aside.open")));
+  for (const button of all(".tools button"))
+    button.setAttribute("aria-pressed", String(button.classList.contains("on")));
+  if (active && document.activeElement === document.body)
+    $(active)?.focus({ preventScroll: true });
+}
+
 function render() {
   if (!state) return;
-  if (!Object.hasOwn(pages, page)) page = "Topology";
+  if (!Object.hasOwn(pages, page)) page = "Overview";
+  const el = document.activeElement;
+  const scope = el.closest("aside,header,main")?.localName;
+  const active = el.dataset.action && scope ? scope + ' [data-action="' + el.dataset.action + '"]'
+    : el.matches("#filter, .plot, .blocks") ? (el.id ? "#filter" : "." + el.className) : null;
+  document.title = (alerts.length ? "(" + alerts.length + ") " : "") + page + " · PVE Pulse";
   document.documentElement.classList.toggle("dark", dark);
   const groups = { Topology: "Infrastructure", Metrics: "Monitoring" };
   $("nav").innerHTML = Object.entries(pages)
@@ -632,6 +700,7 @@ function render() {
   lucide.createIcons();
   graph();
   scale();
+  restoreControls(active);
 }
 let lastInteraction = 0;
 for (const event of ["pointerdown", "keydown", "click"]) {
@@ -649,12 +718,14 @@ async function load(background = false) {
     const r = await fetch("/api/state?hours=" + range, { cache: "no-store" });
     if (id !== request) return;
     if (r.status === 403) {
+      if ($("aside.open")) drawer(false);
       state = null;
       $("nav").innerHTML = $("header").innerHTML = "";
       $("#content").innerHTML =
         "<section>Open PVE Pulse directly from your home network.</section>";
       return;
     }
+    if (!r.ok) throw Error("State request failed");
     const s = await r.json();
     if (id !== request) return;
     if (!s.ts || Date.now() - s.ts * 1000 > 100000) throw Error();
@@ -686,8 +757,6 @@ async function load(background = false) {
     }));
     host = machines.at(-1);
     alerts = [...(s.capacity || []), ...(s.checks || [])];
-    document.title =
-      (alerts.length ? "(" + alerts.length + ") " : "") + "PVE Pulse";
     chosen = Math.max(
       0,
       machines.findIndex((g) => g.key === key),
@@ -704,6 +773,8 @@ async function load(background = false) {
     render();
     $(".viewport")?.scrollTo(x || 0, y || 0);
   } catch (e) {
+    if (id !== request) return;
+    if ($("aside.open")) drawer(false);
     state = null;
     $("nav").innerHTML = "";
     $("header").innerHTML = "";
@@ -713,6 +784,11 @@ async function load(background = false) {
   }
 }
 document.addEventListener("click", (e) => {
+  if (e.target.closest(".skip")) {
+    e.preventDefault();
+    $("main").focus();
+    return;
+  }
   const picker = $("#range");
   const option = e.target.closest("[data-hours]");
   if (picker && !picker.contains(e.target)) picker.open = false;
@@ -728,13 +804,13 @@ document.addEventListener("click", (e) => {
   }
   const a = e.target.closest("button")?.dataset.action;
   if ($("aside").classList.contains("open")) {
-    $("aside").classList.remove("open");
+    drawer(false);
     if (!e.target.closest("aside")) return;
   }
-  if (!a) return;
+  if (!a || a === "close") return;
   $("#tip").hidden = true;
   if ($("dialog").open) $("dialog").close();
-  if (a === "menu") return $("aside").classList.add("open");
+  if (a === "menu") return drawer(true);
   if (a.startsWith("page")) {
     filter = "All";
     showState = "all";
@@ -760,7 +836,7 @@ document.addEventListener("click", (e) => {
     chosen = id;
     go("Topology");
     $(".viewport").scrollTo(x || 0, y || 0);
-    if (innerWidth <= 960) $(".info").scrollIntoView({ behavior: "smooth" });
+    if (innerWidth <= 960) $(".info").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
     return;
   }
   if (a === "logs") {
@@ -791,6 +867,10 @@ document.addEventListener("change", (e) => {
     render();
   }
 });
+document.addEventListener("pointerout", (e) => {
+  if (!e.relatedTarget?.closest?.("[data-tip]")) $("#tip").hidden = true;
+});
+window.addEventListener("scroll", () => { $("#tip").hidden = true; }, true);
 document.addEventListener("pointermove", (e) => {
   const t = $("#tip"),
     s = e.target.closest("[data-tip]")?.dataset.tip;
@@ -800,7 +880,7 @@ document.addEventListener("pointermove", (e) => {
   t.style.left =
     Math.max(4, Math.min(innerWidth - t.offsetWidth - 5, e.clientX + 12)) +
     "px";
-  t.style.top = Math.max(4, e.clientY - 48) + "px";
+  t.style.top = Math.max(4, e.clientY - t.offsetHeight - 10) + "px";
 });
 window.onpopstate = () => {
   page = location.hash.slice(1) || "Overview";
@@ -816,6 +896,10 @@ document.addEventListener("focusin", (e) => {
   if (picker && !picker.contains(e.target)) picker.open = false;
 });
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    $("#tip").hidden = true;
+    if ($("aside.open")) return drawer(false);
+  }
   const picker = e.target.closest("#range");
   if (!picker) return;
   if (e.key === "Escape") {
