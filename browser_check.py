@@ -43,6 +43,9 @@ def check(page):
         requests.append(url.path + "?" + url.query)
         if url.path == "/api/state":
             route.fulfill(json=data)
+        elif url.path.endswith("/metrics"):
+            values = [42, 73] if "/lxc/102/" in url.path else [None, None]
+            route.fulfill(json=dict(ts=data["ts"], bucket_seconds=30, history=[[data["ts"], *values]]))
         elif url.path.startswith("/api/guests/"):
             route.fulfill(json={"events": [dict(ts=int(time.time()), id="102", title="vzstart",
                                                detail="Started web", level="ok")]})
@@ -114,6 +117,16 @@ def check(page):
         click("show-" + status)
         expect(page.locator(".leaf")).to_have_count(1)
         expect(page.locator(".leaf .lamp")).to_have_attribute("aria-label", status)
+        expect(page.locator(".chart h2")).to_have_text(
+            "VM performance" if status == "stopped" else "Container performance")
+        if status == "stopped":
+            expect(page.locator(".plot")).to_contain_text("No running samples")
+        else:
+            expect(page.locator(".plot")).to_have_attribute("aria-valuemax", "0")
+            assert "CPU 42%" in page.locator(".plot").get_attribute("aria-valuetext")
+    page.click(".root-node")
+    expect(page.locator(".chart h2")).to_have_text("Host performance")
+    expect(page.locator(".plot")).to_have_attribute("aria-valuemax", "1")
     for button, value in (("in", "120%"), ("out", "100%"), ("reset", "100%")):
         click(button)
         expect(page.locator(".percent")).to_have_text(value)

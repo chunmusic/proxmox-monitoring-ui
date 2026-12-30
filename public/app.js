@@ -244,12 +244,23 @@ function inspector() {
  <h3>Recent events</h3>${timeline(events.filter((e) => g === host || e.id === String(g.id)).slice(0, 3))}<hr>
  <dl><dt>Uptime</dt><dd>${duration(g.uptime)}</dd><dt>CPU cores</dt><dd>${esc(g.cores)}</dd><dt>Memory</dt><dd>${bytes(g.ram)}</dd><dt>Disk</dt><dd>${bytes(g.disk)}</dd></dl></section>`;
 }
+function chartTarget() {
+  return page === "Topology" ? machines[chosen] : host;
+}
+
 function chart() {
+  const target = chartTarget();
+  const guest = target !== host;
+  const title = guest ? (target.type === "VM" ? "VM" : "Container") + " performance"
+    : page === "Network" ? "Network traffic" : state.error ? "Container performance" : "Host performance";
+  const subtitle = guest ? [target.name, target.type + " " + target.id, target.status, times[range]].join(" · ")
+    : target.name + " · Recorded samples";
   const net = page === "Network";
-  const values = net ? [host.rx, host.tx] : [host.cpu, host.mem];
+  const values = net ? [host.rx, host.tx] : guest && target.status !== "running"
+    ? [null, null] : [target.cpu, target.mem];
   const latest = values.map(value => value == null ? "—" :
     net ? Number(value.toFixed(2)) + " Mbps" : pct(value));
-  return `<section class="chart"><div class="line"><div><h2>${net ? "Network traffic" : state.error ? "Container performance" : "Host performance"}</h2><p class="mut">${esc(host.name)} · Recorded samples</p></div><div class="flex legend"><span class="flex"><i class="dot" style="background:var(--orange)"></i>${net ? "RX" : "CPU"} <b>${latest[0]}</b></span><span class="flex"><i class="dot" style="background:var(--purple)"></i>${net ? "TX" : "RAM"} <b>${latest[1]}</b></span></div></div><div class="plot"></div></section>`;
+  return `<section class="chart"><div class="line"><div><h2>${title}</h2><p class="mut">${esc(subtitle)}</p></div><div class="flex legend"><span class="flex"><i class="dot" style="background:var(--orange)"></i>${net ? "RX" : "CPU"} <b>${latest[0]}</b></span><span class="flex"><i class="dot" style="background:var(--purple)"></i>${net ? "TX" : "RAM"} <b>${latest[1]}</b></span></div></div><div class="plot"></div></section>`;
 }
 // One keyboard stop per series, with the same readings as the pointer tooltip.
 function browseSeries(element, label, count, reading, position) {
@@ -285,6 +296,8 @@ function browseSeries(element, label, count, reading, position) {
   select(index, false);
 }
 
+// Share the request across resize events. A new selection or sample invalidates it.
+let guestSeries;
 function graph() {
   for (const row of all(".blocks")) {
     const bins = row.children;
@@ -292,21 +305,53 @@ function graph() {
       i => bins[i].dataset.tip, i => (i + 0.5) / bins.length);
   }
   const p = $(".plot");
-  if (!p || !state) return;
+  const target = p && state && chartTarget();
+  const key = target && target !== host ? target.key : null;
+  if (guestSeries && (guestSeries.key !== key || guestSeries.range !== range || guestSeries.ts !== state?.ts)) {
+    guestSeries.controller.abort();
+    guestSeries = null;
+  }
+  if (!target) return;
+  if (!key) return drawSeries(p, state);
+  if (guestSeries?.data) return drawSeries(p, guestSeries.data);
+  p.textContent = "Loading guest history…";
+  if (guestSeries) return;
+  const controller = new AbortController();
+  const request = guestSeries = { key, range, ts: state.ts, controller };
+  fetch("/api/guests/" + key + "/metrics?hours=" + range, {
+    cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+  }).then(response => {
+    if (!response.ok) throw Error("Guest metrics unavailable");
+    return response.json();
+  }).then(data => {
+    if (guestSeries !== request || !state || !$(".plot")) return;
+    request.data = data;
+    drawSeries($(".plot"), data);
+  }).catch(() => {
+    if (guestSeries !== request) return;
+    guestSeries = null;
+    const plot = $(".plot");
+    if (plot) plot.textContent = "Guest history unavailable. Refresh to retry.";
+  });
+}
+
+function drawSeries(p, series) {
   const net = page === "Network",
-    hist = state.history.map((r) => [
+    hist = series.history.map((r) => [
       r[0],
       ...r.slice(net ? 3 : 1, net ? 5 : 3),
     ]);
   if (!hist.some((r) => r[1] != null || r[2] != null)) {
-    p.textContent = "No samples yet";
+    p.textContent = chartTarget() === host ? "No samples yet" :
+      "No running samples for this guest in the selected time range.";
     return;
   }
   const w = p.clientWidth,
     h = p.clientHeight,
     start = hist[0][0],
-    span = Math.max(30, state.ts - start),
-    max = net ? Math.max(0.01, ...hist.flatMap((r) => r.slice(1))) * 1.1 : 100;
+    span = Math.max(30, series.ts - start),
+    max = net ? Math.max(0.01, ...hist.flatMap((r) => r.slice(1))) * 1.1
+      : Math.ceil(Math.max(100, ...hist.flatMap(r => r.slice(1))) / 10) * 10;
   let svg = "",
     labels = "";
   for (let i = 0; i <= 4; i++) {
@@ -332,7 +377,7 @@ function graph() {
       const x = ((t - start) * w) / span,
         y = h - (v * h) / max;
       path +=
-        (prev && t - prev < Math.max(80, (state.bucket_seconds || 30) * 2.5)
+        (prev && t - prev < Math.max(80, (series.bucket_seconds || 30) * 2.5)
           ? "L"
           : "M") +
         x +
@@ -374,7 +419,7 @@ function graph() {
     const r = hist.reduce((a, b) =>
       Math.abs(a[0] - t) < Math.abs(b[0] - t) ? a : b,
     );
-    if (Math.abs(t - r[0]) > Math.max(45, state.bucket_seconds || 30)) {
+    if (Math.abs(t - r[0]) > Math.max(45, series.bucket_seconds || 30)) {
       p.dataset.tip = "No measurements";
       return;
     }

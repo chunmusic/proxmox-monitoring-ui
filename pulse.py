@@ -320,6 +320,27 @@ def collect():
     snapshot=dict(ts=ts,capacity=capacity,checks=checks,load1=load1,other_nodes=0 if error else other_nodes,error=error,warnings=warnings,machines=machines,disks=disks,
         events=sorted(tasks+journal,key=lambda e:-e['ts']),source="local" if error else "pve")
 
+def guest_metrics(key, hours):
+    current = snapshot
+    if not any(g['key'] == key for g in current.get('machines', [])):
+        return None
+    end = current['ts']
+    start = end - hours * 3600
+    with database() as db:
+        first = db.execute("SELECT min(ts) FROM samples WHERE k=? AND ts BETWEEN ? AND ?",
+                           (key, start, end)).fetchone()[0]
+        if first is None:
+            return dict(history=[], bucket_seconds=30, ts=end)
+        width = max(30, (end - first) // 480)
+        # Keep stopped intervals in the timeline, without treating them as zero usage.
+        history = list(db.execute("""
+            SELECT max(ts), avg(CASE WHEN up=1 THEN cpu END), avg(CASE WHEN up=1 THEN mem END)
+            FROM samples WHERE k=? AND ts BETWEEN ? AND ?
+            GROUP BY (ts-?)/? ORDER BY max(ts)
+        """, (key, start, end, first, width)))
+    return dict(history=history, bucket_seconds=width, ts=end)
+
+
 def data(hours):
     state=snapshot.copy()
     if not state:return {}
