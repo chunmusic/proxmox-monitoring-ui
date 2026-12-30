@@ -243,6 +243,27 @@ def collect():
     snapshot=dict(ts=ts,capacity=capacity,checks=checks,load1=load1,other_nodes=0 if error else other_nodes,error=error,warnings=warnings,machines=machines,disks=disks,
         events=sorted(tasks+journal,key=lambda e:-e['ts']),source="local" if error else "pve")
 
+def guest_metrics(key, hours):
+    current = snapshot
+    if not any(g['key'] == key for g in current.get('machines', [])):
+        return None
+    end = current['ts']
+    start = end - hours * 3600
+    with database() as db:
+        first = db.execute("SELECT min(ts) FROM samples WHERE k=? AND ts BETWEEN ? AND ?",
+                           (key, start, end)).fetchone()[0]
+        if first is None:
+            return dict(history=[], bucket_seconds=30, ts=end)
+        width = max(30, (end - first) // 480)
+        # Keep stopped intervals in the timeline, without treating them as zero usage.
+        history = list(db.execute("""
+            SELECT max(ts), avg(CASE WHEN up=1 THEN cpu END), avg(CASE WHEN up=1 THEN mem END)
+            FROM samples WHERE k=? AND ts BETWEEN ? AND ?
+            GROUP BY (ts-?)/? ORDER BY max(ts)
+        """, (key, start, end, first, width)))
+    return dict(history=history, bucket_seconds=width, ts=end)
+
+
 def data(hours):
     state=snapshot.copy()
     if not state:return {}
@@ -301,10 +322,13 @@ class Handler(BaseHTTPRequestHandler):
         if not allowed(self.client_address[0],self.headers):
             return self.answer(403)
         path=urllib.parse.urlsplit(self.path)
-        if path.path=='/api/state':
+        guest = re.fullmatch(r'/api/guests/((?:qemu|lxc)/[0-9]+)/metrics', path.path)
+        if guest or path.path=='/api/state':
             hours=urllib.parse.parse_qs(path.query).get("hours",['24'])[0]
             if hours not in ['6','24','168','720']:return self.answer(400)
-            return self.answer(200,json.dumps(data(int(hours)),allow_nan=False).encode())
+            result = guest_metrics(guest[1], int(hours)) if guest else data(int(hours))
+            if result is None:return self.answer(404)
+            return self.answer(200,json.dumps(result,allow_nan=False).encode())
         assets={'/':('index.html','text/html; charset=utf-8'),'/inter.woff2':('inter.woff2','font/woff2'),
                 '/dm.woff2':('dm.woff2','font/woff2'),'/thai.woff2':('thai.woff2','font/woff2'),
                 '/app.js':('app.js','text/javascript'),'/lucide.min.js':('lucide.min.js','text/javascript'),'/style.css':('style.css','text/css')}

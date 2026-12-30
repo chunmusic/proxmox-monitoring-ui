@@ -53,6 +53,27 @@ class LanTest(unittest.TestCase):
         self.assertFalse(pulse.allowed("192.0.2.2",dict(headers,Forwarded="for=203.0.113.7")))
 
 class HistoryTest(unittest.TestCase):
+    def test_guest_metrics(self):
+        end = 4000000
+        machines = [dict(key=k) for k in ('qemu/101', 'lxc/102', 'qemu/103', 'node/pve1')]
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                pulse, DB=Path(tmp)/'samples.db', snapshot=dict(ts=end, machines=machines)):
+            pulse.init()
+            with pulse.database() as db:
+                db.executemany('INSERT INTO samples VALUES(?,?,?,?,?,NULL,NULL)', [
+                    (end-25000, 'qemu/101', 1, 50, 60),
+                    (end-90, 'qemu/101', 1, 8, 55),
+                    (end-30, 'qemu/101', 0, 0, 0),
+                    (end, 'lxc/102', 1, 42, 73),
+                    (end, 'node/pve1', 1, 99, 98),
+                ])
+            self.assertEqual(pulse.guest_metrics('qemu/101', 6)['history'],
+                             [(end-90, 8, 55), (end-30, None, None)])
+            self.assertEqual(pulse.guest_metrics('qemu/101', 24)['history'][0], (end-25000, 50, 60))
+            self.assertEqual(pulse.guest_metrics('lxc/102', 24)['history'], [(end, 42, 73)])
+            self.assertEqual(pulse.guest_metrics('qemu/103', 24)['history'], [])
+            self.assertIsNone(pulse.guest_metrics('qemu/999', 24))
+
     def test_partial_history_and_node_scope(self):
         with tempfile.TemporaryDirectory() as tmp, patch.multiple(pulse, DB=Path(tmp)/'history.db',snapshot={
             'ts':4000000,'events':[],'machines':[{'key':'node/pve1'}]}):
