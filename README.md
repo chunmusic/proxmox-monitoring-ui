@@ -44,3 +44,17 @@ Run `python3 line_notify.py` or `python3 telegram_notify.py` in a private termin
 Run `.venv/bin/python -m pip install -r requirements-dev.txt` and then `.venv/bin/python -B -m unittest` from the project root before customizing the example settings. The tests use temporary databases and simulated API responses.
 
 See LICENSE for the project license and the license files in public/ for bundled fonts, Vue and Lucide icons.
+
+## Dashboard checks
+
+Run the offline browser checks from a Python virtual environment in the repository root.
+
+```sh
+python -m pip install playwright==1.66.1
+python -m playwright install chromium
+python browser_check.py
+```
+
+The script uses temporary SQLite data, intercepts browser requests and simulates Proxmox responses. It covers every dashboard page at 320, 375, 1024 and 1440 pixels, both themes, keyboard navigation, chart readings, all time ranges, topology, guest status, logs and alert recovery. It requires no server credentials and sends no notifications. The notification unit tests simulate provider responses. Live delivery needs a paired destination.
+
+On the dashboard, focus the availability strip or line chart and use the arrow keys to inspect samples. Home and End move to the first and last samples. Escape hides the tooltip or closes the mobile navigation.
